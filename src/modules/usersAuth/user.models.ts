@@ -1,0 +1,215 @@
+import bcrypt from "bcrypt";
+import jwt from "jsonwebtoken";
+import mongoose, { Document, Model, Schema } from "mongoose";
+import config from "../../config";
+import CustomError from "../../helpers/CustomError";
+import { authProvider, IUser, role, status } from "./user.interface";
+
+const userSchema = new Schema<IUser>(
+  {
+    firstName: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    lastName: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    email: {
+      type: String,
+      required: true,
+      unique: true,
+      lowercase: true,
+      trim: true,
+    },
+    phone: {
+      type: String,
+      required: true,
+      unique: true,
+      trim: true,
+    },
+    address: {
+      type: String,
+      required: false,
+      trim: true,
+    },
+    company: {
+      type: String,
+      required: false,
+      trim: true,
+    },
+    website: {
+      type: String,
+      required: false,
+      trim: true,
+    },
+    selfIntroduction: {
+      type: String,
+      trim: true,
+      maxLength: 100,
+    },
+    profession: {
+      type: String,
+      trim: true,
+    },
+    password: {
+      type: String,
+      required: false,
+      select: false,
+    },
+    role: {
+      type: String,
+      enum: Object.values(role),
+      default: role.USER,
+    },
+    provider: {
+      type: String,
+      enum: Object.values(authProvider),
+      default: authProvider.LOCAL,
+    },
+    profileImage: {
+      public_id: String,
+      secure_url: String,
+      _id: false,
+    },
+    status: {
+      type: String,
+      enum: Object.values(status),
+      default: status.ACTIVE,
+    },
+    isVerified: {
+      type: Boolean,
+      required: true,
+      default: false,
+    },
+    verificationOtp: {
+      type: String,
+      required: false,
+    },
+    verificationOtpExpire: {
+      type: Date,
+    },
+    refreshToken: {
+      type: String,
+    },
+    resetPassword: {
+      otp: { type: String },
+      otpExpire: { type: Date },
+      token: { type: String },
+      tokenExpire: { type: Date },
+    },
+    rememberMe: {
+      type: Boolean,
+      default: false,
+    },
+    location: {
+      type: {
+        type: String,
+        enum: ["Point"],
+      },
+      coordinates: {
+        type: [Number],
+      },
+      address: String,
+    },
+  },
+  {
+    timestamps: true,
+  },
+);
+
+userSchema.pre<IUser>("save", async function () {
+  const UserModel = this.constructor as Model<IUser>;
+  const existingUser = await UserModel.findOne({ email: this.email });
+
+  if (existingUser && existingUser._id.toString() !== this._id.toString()) {
+    throw new CustomError(409, "Email already exists");
+  }
+});
+
+userSchema.pre<IUser & Document>("save", async function () {
+  if (!this.isModified("password") || !this.password) return;
+
+  const salt = await bcrypt.genSalt(config.bcryptSaltRounds);
+  this.password = await bcrypt.hash(this.password, salt);
+});
+
+userSchema.index({ location: "2dsphere" }, { sparse: true });
+
+userSchema.methods.comparePassword = async function (
+  password: string,
+): Promise<boolean> {
+  if (!this.password) return false;
+  return bcrypt.compare(password, this.password);
+};
+
+userSchema.methods.updatePassword = async function (
+  currentPassword: string,
+  newPassword: string,
+): Promise<boolean> {
+  const isValid = await this.comparePassword(currentPassword);
+  if (!isValid) {
+    throw new CustomError(401, "Current password is incorrect");
+  }
+
+  const isMatch = await this.comparePassword(newPassword);
+  if (isMatch) {
+    throw new CustomError(
+      400,
+      "New password must be different from current password",
+    );
+  }
+
+  this.password = newPassword;
+  return true;
+};
+
+userSchema.methods.createAccessToken = function () {
+  return jwt.sign(
+    { userId: this._id, email: this.email, role: this.role },
+    config.jwt.accessTokenSecret as string,
+    {
+      expiresIn:
+        config.env === "development"
+          ? "1d"
+          : this.rememberMe
+            ? "3d"
+            : (config.jwt.accessTokenExpires as any),
+    },
+  );
+};
+
+userSchema.methods.createRefreshToken = function () {
+  return jwt.sign(
+    { userId: this._id },
+    config.jwt.refreshTokenSecret as string,
+    {
+      expiresIn: config.jwt.refreshTokenExpires as any,
+    },
+  );
+};
+
+userSchema.methods.generateResetPasswordToken = function () {
+  return jwt.sign(
+    { userId: this._id, email: this.email },
+    config.passwordResetTokenSecret as string,
+    {
+      expiresIn: config.passwordResetTokenExpire as any,
+    },
+  );
+};
+
+userSchema.methods.verifyAccessToken = function (token: string) {
+  return jwt.verify(token, config.jwt.accessTokenSecret as string);
+};
+
+userSchema.methods.verifyRefreshToken = function (token: string) {
+  return jwt.verify(token, config.jwt.refreshTokenSecret as string);
+};
+
+export const userModel: Model<IUser> = mongoose.model<IUser>(
+  "User",
+  userSchema,
+);
